@@ -22,6 +22,7 @@ Examples:
     python cuaca.py
     python cuaca.py --rain          # will it rain in the next 24 hours?
     python cuaca.py --oneline       # one short line, for status bars
+    python cuaca.py --alerts        # official BMKG thunderstorm/heavy-rain warnings
 
 The region-code lookup data (province / regency / district / village) comes
 from the open-source project kodewilayah/permendagri-72-2019 (based on
@@ -36,6 +37,7 @@ import re
 import sys
 import time
 import unicodedata
+import xml.etree.ElementTree as ET
 from collections import namedtuple
 from functools import lru_cache
 from datetime import datetime, timedelta, timezone
@@ -279,8 +281,37 @@ def save_config(cfg):
 SOURCE = "BMKG (Indonesia's Meteorological, Climatological, and Geophysical Agency)"
 
 
+def _place_from_lokasi(lokasi):
+    """Where BMKG says this forecast is for (province, district, coordinates...)."""
+    def num(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+    return {
+        "province": lokasi.get("provinsi"), "regency": lokasi.get("kotkab"),
+        "district": lokasi.get("kecamatan"), "village": lokasi.get("desa"),
+        "lat": num(lokasi.get("lat")), "lon": num(lokasi.get("lon")),
+    }
+
+
+def place_from_label(label):
+    """Fallback for old cache entries: 'Village, District, Regency, Province'."""
+    parts = [p.strip() for p in (label or "").split(",")]
+    if len(parts) >= 4:
+        return {"village": parts[0], "district": parts[1], "regency": parts[2],
+                "province": parts[-1], "lat": None, "lon": None}
+    return {}
+
+
 def get_forecast_data(adm4_code):
     """Fetch BMKG data and return (label_from_api, flat_forecasts). Raises BmkgError."""
+    label, slots, _place = get_forecast_payload(adm4_code)
+    return label, slots
+
+
+def get_forecast_payload(adm4_code):
+    """Like get_forecast_data, but returns (label, flat_forecasts, place)."""
     if not ADM4_RE.match(adm4_code):
         raise BmkgError(
             f"'{adm4_code}' is not a valid region code. Expected the format "
@@ -319,7 +350,7 @@ def get_forecast_data(adm4_code):
     )
     if not api_label and not flat_forecasts:
         raise BmkgError(f"BMKG returned no data for region code {adm4_code}.")
-    return api_label or adm4_code, flat_forecasts
+    return api_label or adm4_code, flat_forecasts, _place_from_lokasi(lokasi)
 
 
 # --------------------------------------------------------------------------
@@ -333,9 +364,10 @@ def get_forecast_data(adm4_code):
 CACHE_TTL_SECONDS = 30 * 60
 CACHE_VERSION = 1
 
-Forecast = namedtuple("Forecast", "label slots cache_age offline")
+Forecast = namedtuple("Forecast", "label slots cache_age offline place", defaults=(None,))
 # cache_age: seconds since the data was fetched when it came from the cache, else None
 # offline:   True if BMKG was unreachable and an expired cached copy is being shown
+# place:     dict(province, regency, district, village, lat, lon) or None
 
 
 def cache_dir():
@@ -369,7 +401,7 @@ def _read_cache(adm4_code):
     return None
 
 
-def _write_cache(adm4_code, label, slots, now):
+def _write_cache(adm4_code, label, slots, now, place=None):
     """Best-effort atomic write; a read-only disk must never break the forecast."""
     if not slots:
         return
@@ -379,13 +411,18 @@ def _write_cache(adm4_code, label, slots, now):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"version": CACHE_VERSION, "fetched_at": now,
-                       "label": label, "slots": slots}, f, ensure_ascii=False)
+                       "label": label, "slots": slots, "place": place}, f, ensure_ascii=False)
         os.replace(tmp, path)
     except OSError:
         try:
             os.remove(tmp)
         except OSError:
             pass
+
+
+def _cached_place(entry):
+    place = entry.get("place")
+    return place if isinstance(place, dict) else place_from_label(entry.get("label"))
 
 
 def load_forecast(adm4_code, refresh=False, now=None):
@@ -399,16 +436,16 @@ def load_forecast(adm4_code, refresh=False, now=None):
     if cached and not refresh:
         age = max(0.0, now - cached["fetched_at"])
         if age < CACHE_TTL_SECONDS:
-            return Forecast(cached["label"], cached["slots"], age, False)
+            return Forecast(cached["label"], cached["slots"], age, False, _cached_place(cached))
     try:
-        label, slots = get_forecast_data(adm4_code)
+        label, slots, place = get_forecast_payload(adm4_code)
     except BmkgNetworkError:
         if cached:
             return Forecast(cached["label"], cached["slots"],
-                            max(0.0, now - cached["fetched_at"]), True)
+                            max(0.0, now - cached["fetched_at"]), True, _cached_place(cached))
         raise
-    _write_cache(adm4_code, label, slots, now)
-    return Forecast(label, slots, None, False)
+    _write_cache(adm4_code, label, slots, now, place)
+    return Forecast(label, slots, None, False, place)
 
 
 def human_duration(seconds):
@@ -540,7 +577,7 @@ def format_block(block, indent="   "):
         f"{indent}Temperature : {_fmt(block.get('t'))}\u00b0C",
         f"{indent}Humidity    : {_fmt(block.get('hu'))}%",
         f"{indent}Wind        : {wind}",
-        *( [f"{indent}Rain        : {precip_mm(block):g} mm"] if precip_mm(block) is not None else [] ),
+        *( [f"{indent}Precip (tp) : {precip_mm(block):g} mm"] if precip_mm(block) is not None else [] ),
         f"{indent}Cloud cover : {_fmt(block.get('tcc'))}%",
         f"{indent}Visibility  : {block.get('vs_text') or 'not reported'}",
     ]
@@ -568,8 +605,9 @@ def print_full_forecast(flat_forecasts):
         time_str = dt.strftime("%H:%M")
         wind = f"{_fmt(block.get('ws'))} km/h {_fmt(block.get('wd'))}"
         weather = translate_weather(block.get("weather_desc"), block.get("weather_desc_en")) or "?"
+        mark = "\U0001F327" if slot_is_wet(block) else "  "   # emoji is 2 columns wide
         print(
-            f"  {time_str}  {weather:<30}"
+            f"  {time_str} {mark} {weather:<30}"
             f" {_fmt(block.get('t')):>3}\u00b0C  hum {_fmt(block.get('hu')):>3}%"
             f"  wind {wind:<12}  cloud {_fmt(block.get('tcc')):>3}%"
             f"  rain {_fmt(precip_mm(block)):>4}mm"
@@ -600,7 +638,7 @@ STALE_WARNING = (
 )
 
 
-def build_forecast_json(adm4_code, display_name=None, full=False, refresh=False):
+def build_forecast_json(adm4_code, display_name=None, full=False, refresh=False, alerts=True):
     """Build a JSON-serializable dict of the forecast, mirroring the printed output."""
     fc = load_forecast(adm4_code, refresh=refresh)
     flat_forecasts = fc.slots
@@ -618,11 +656,19 @@ def build_forecast_json(adm4_code, display_name=None, full=False, refresh=False)
         result["forecasts"] = []
         return result
 
+    now_local = region_now(flat_forecasts)
+    outlook = analyze_rain(flat_forecasts, now_local, MAX_RAIN_HOURS if full else DEFAULT_RAIN_HOURS)
+    outlook.pop("slots")          # the forecast itself already lists every slot
+    result["rain_outlook"] = outlook
+    if alerts:                    # key is present only if the warning check actually succeeded
+        covering = check_alerts_for(fc, now_local, refresh=refresh)
+        if covering is not None:
+            result["warnings"] = [alert_to_dict(a, now_local) for a in covering]
+
     if full:
         result["forecasts"] = [block_to_dict(b) for b in flat_forecasts]
         return result
 
-    now_local = region_now(flat_forecasts)
     next_block, stale = pick_next_forecast(flat_forecasts, now_local)
     tomorrow_morning = closest_to_time(flat_forecasts, now_local.date() + timedelta(days=1), 8)
 
@@ -635,7 +681,7 @@ def build_forecast_json(adm4_code, display_name=None, full=False, refresh=False)
     return result
 
 
-def fetch_and_print_weather(adm4_code, display_name=None, full=False, refresh=False):
+def fetch_and_print_weather(adm4_code, display_name=None, full=False, refresh=False, alerts=True):
     """Print the forecast and return the location label that was shown."""
     fc = load_forecast(adm4_code, refresh=refresh)
     flat_forecasts = fc.slots
@@ -650,17 +696,21 @@ def fetch_and_print_weather(adm4_code, display_name=None, full=False, refresh=Fa
         print("No forecast data available.")
         return label
 
+    now_local = region_now(flat_forecasts)
     if full:
+        print_rain_outlook(fc, now_local, MAX_RAIN_HOURS, alerts=alerts, refresh=refresh)
         print_full_forecast(flat_forecasts)
         print(f"\nSource: {SOURCE}")
         if footer_note:
             print(footer_note)
         return label
 
-    now_local = region_now(flat_forecasts)
     next_block, stale = pick_next_forecast(flat_forecasts, now_local)
     if stale:
         print(f"\u26a0\ufe0f  {STALE_WARNING}\n")
+    else:
+        print_rain_outlook(fc, now_local, DEFAULT_RAIN_HOURS, alerts=alerts, refresh=refresh)
+        print("-" * 60)
     print("\U0001F534 NEXT UPCOMING FORECAST:")
     print(format_block(next_block))
     print("-" * 60)
@@ -673,8 +723,8 @@ def fetch_and_print_weather(adm4_code, display_name=None, full=False, refresh=Fa
         print("\U0001F305 TOMORROW MORNING FORECAST: Data not available yet.")
 
     print(
-        "\n(Tip: add --full to see the complete 3-day, 3-hourly forecast "
-        "with wind, cloud cover, and visibility for every slot.)"
+        "\n(Tip: --rain lists every slot with its rain details; --full shows the complete "
+        "3-day, 3-hourly forecast with wind, cloud cover, and visibility.)"
     )
     print(f"\nSource: {SOURCE}")
     if issued_note(flat_forecasts):
@@ -700,9 +750,13 @@ MAX_RAIN_HOURS = 72
 ONELINE_RAIN_HOURS = 12
 
 
-# BMKG's `tp` is a precipitation estimate in mm. A slot also counts as rainy when
-# it reaches this amount even if its category isn't a rain one (BMKG reports
-# trace amounts like 0.1 mm under plain "Berawan", which we don't call rain).
+# CAUTION: BMKG's `tp` field is NOT in BMKG's published API documentation (data.bmkg.go.id
+# lists t, hu, weather_desc, ws, wd, tcc, vs_text... but not tp). It appears in live
+# responses and looks like precipitation in mm, but its exact meaning (accumulation
+# period, model basis) is unconfirmed. So it is shown, labelled as "tp", and only
+# used as a heuristic: a slot also counts as rainy when tp reaches this amount even
+# if its category isn't a rain one. Small values (0.1-0.3) turn up under "Cerah" and
+# "Berawan", and are not called rain.
 RAIN_MM_THRESHOLD = 1.0
 
 
@@ -860,6 +914,30 @@ def rain_followups(an, now_local):
     return lines
 
 
+def rain_summary_lines(an, now_local):
+    """Headline, later rainy spells and the heaviest slot: shared by --rain and the default view."""
+    lines = [rain_headline(an, now_local), *rain_followups(an, now_local)]
+    if an["heaviest"]:
+        h = an["heaviest"]
+        when = _time_with_day(datetime.strptime(h["datetime"], DATETIME_FMT), now_local)
+        lines.append(f"Heaviest: {translate_weather(h['weather_desc_id'], h['weather_desc_en'])} at {when}")
+    return lines
+
+
+def print_rain_outlook(fc, now_local, hours, alerts=True, refresh=False):
+    """
+    Compact rain section for the default and --full views. Rain must never be hidden behind
+    a flag: the default view only shows two hand-picked slots, so it can easily miss a shower.
+    """
+    warnings = check_alerts_for(fc, now_local, refresh=refresh) if alerts else None
+    for a in warnings or []:
+        print(f"\u26a0\ufe0f  BMKG warning: {a['event']}: {alert_phrase(a, now_local)}.")
+    an = analyze_rain(fc.slots, now_local, hours)
+    print(f"\U0001F327  RAIN OUTLOOK (next {hours} h):")
+    for line in rain_summary_lines(an, now_local):
+        print(f"   {line}")
+
+
 def rain_phrase(an, now_local):
     """Very short version for --oneline."""
     if an["will_rain"] is None:
@@ -873,7 +951,7 @@ def rain_phrase(an, now_local):
     return f"rain {_time_with_day(start, now_local)} (in {human_duration(an['starts_in_minutes'] * 60)})"
 
 
-def build_rain_json(adm4_code, display_name=None, hours=DEFAULT_RAIN_HOURS, refresh=False):
+def build_rain_json(adm4_code, display_name=None, hours=DEFAULT_RAIN_HOURS, refresh=False, alerts=True):
     fc = load_forecast(adm4_code, refresh=refresh)
     now_local = region_now(fc.slots)
     an = analyze_rain(fc.slots, now_local, hours)
@@ -885,12 +963,16 @@ def build_rain_json(adm4_code, display_name=None, hours=DEFAULT_RAIN_HOURS, refr
     }
     _add_cache_info(result, fc)
     _add_issued(result, fc.slots)
+    if alerts:  # key is present only if the warning check actually succeeded
+        covering = check_alerts_for(fc, now_local, refresh=refresh)
+        if covering is not None:
+            result["warnings"] = [alert_to_dict(a, now_local) for a in covering]
     if an["will_rain"] is None:
         _add_warning(result, STALE_WARNING)
     return result
 
 
-def print_rain(adm4_code, display_name=None, hours=DEFAULT_RAIN_HOURS, refresh=False):
+def print_rain(adm4_code, display_name=None, hours=DEFAULT_RAIN_HOURS, refresh=False, alerts=True):
     """Print the rain outlook; return the location label shown."""
     fc = load_forecast(adm4_code, refresh=refresh)
     label = display_name or fc.label
@@ -903,13 +985,13 @@ def print_rain(adm4_code, display_name=None, hours=DEFAULT_RAIN_HOURS, refresh=F
     print(f"\U0001F327  Rain outlook for {label}")
     print(f"   next {hours} h \u00b7 local time there: {now:%a %d %b, %H:%M}")
     print("=" * 60)
-    print(rain_headline(an, now))
-    for line in rain_followups(an, now):
+    warnings = check_alerts_for(fc, now, refresh=refresh) if alerts else None
+    for a in warnings or []:
+        print(f"\u26a0\ufe0f  BMKG warning: {a['event']}: {alert_phrase(a, now)}.")
+    if warnings:
+        print()
+    for line in rain_summary_lines(an, now):
         print(line)
-    if an["heaviest"]:
-        h = an["heaviest"]
-        when = _time_with_day(datetime.strptime(h["datetime"], DATETIME_FMT), now)
-        print(f"Heaviest: {translate_weather(h['weather_desc_id'], h['weather_desc_en'])} at {when}")
     if an["slots"]:
         print()
         for sl in an["slots"]:
@@ -922,7 +1004,10 @@ def print_rain(adm4_code, display_name=None, hours=DEFAULT_RAIN_HOURS, refresh=F
             print(f"  {stamp:<9} {mark} {desc}{amount}{tag}")
         print(f"\n  {an['wet_slots']} of {an['total_slots']} slots rainy.", end="")
         total = an["total_precipitation_mm"]
-        print(f" BMKG's precipitation estimate for the window: {total:g} mm." if total is not None else "")
+        print(f" BMKG's tp figures add up to {total:g} mm over the window." if total is not None else "")
+        if any(sl["precipitation_mm"] for sl in an["slots"]):
+            print(f"  mm = BMKG's `tp` field: not in BMKG's API documentation or shown on its website,"
+                  f" so treat it as a hint. Slots under {RAIN_MM_THRESHOLD:g} mm aren't counted as rain.")
     if an["forecast_ends"] and now + timedelta(hours=hours) > datetime.strptime(an["forecast_ends"], DATETIME_FMT):
         print(f"  (BMKG's forecast only runs until {an['forecast_ends']}.)")
     if an["will_rain"] is False:
@@ -940,7 +1025,7 @@ def print_rain(adm4_code, display_name=None, hours=DEFAULT_RAIN_HOURS, refresh=F
 
 
 def print_oneline(adm4_code, display_name=None, hours=ONELINE_RAIN_HOURS,
-                  rain_only=False, refresh=False):
+                  rain_only=False, refresh=False, alerts=True):
     """One short line (status bars, tmux, shell prompts); return the label."""
     fc = load_forecast(adm4_code, refresh=refresh)
     label = display_name or fc.label
@@ -967,9 +1052,287 @@ def print_oneline(adm4_code, display_name=None, hours=ONELINE_RAIN_HOURS,
             desc = weather_en(block.get("weather_desc"), block.get("weather_desc_en")) or block.get("weather_desc") or "?"
             line = (f"{short}: {_fmt(block.get('t'))}\u00b0C {desc}, "
                     f"wind {_fmt(block.get('ws'))} km/h {_fmt(block.get('wd'))} | {rain}")
+    warnings = check_alerts_for(fc, now, refresh=refresh) if alerts else None
+    if warnings:
+        a = warnings[0]
+        if alert_state(a, now) == "upcoming" and a["starts"]:
+            when = f" from {_time_with_day(a['starts'], now)}"
+        else:
+            when = f" until {_time_with_day(a['ends'], now)}" if a["ends"] else ""
+        line += f" | \u26a0 {a['event']}{when}"
     if fc.offline:
         line += f" (offline; saved {human_duration(fc.cache_age)} ago)"
     print(line)
+    return label
+
+
+# --------------------------------------------------------------------------
+# BMKG nowcast warnings (--alerts)
+# --------------------------------------------------------------------------
+# BMKG publishes official early warnings for significant weather (thunderstorms and
+# heavy rain) as an RSS feed of active warnings, one item per province, each listing
+# the affected districts (kecamatan). They typically last a few hours. This module only
+# tells you whether such a warning covers YOUR district. "No warning" does not mean "no
+# rain": ordinary or light showers never trigger one.
+# Docs: https://data.bmkg.go.id/peringatan-dini-cuaca
+
+ALERT_FEED_URLS = (
+    "https://www.bmkg.go.id/alerts/nowcast/en/rss.xml",   # as used in BMKG's own example code
+    "https://www.bmkg.go.id/alerts/nowcast/en",           # as listed on BMKG's documentation page
+)
+ALERT_CACHE_TTL_SECONDS = 5 * 60   # warnings change "at any time"; keep this short
+ALERT_SOURCE = "BMKG nowcast early warnings (CAP/RSS)"
+ALERT_NOTE = ("These BMKG warnings only cover significant weather such as thunderstorms and "
+              "heavy rain. No warning does not mean it won't rain.")
+
+_MONTHS = {m: i for i, m in enumerate(
+    ["january", "february", "march", "april", "may", "june", "july",
+     "august", "september", "october", "november", "december"], start=1)}
+_ALERT_TIME_RE = re.compile(
+    r"(\d{1,2})\s+([A-Za-z]+)\s+(\d{4}),?\s+(\d{1,2}):(\d{2})\s*(WIB|WITA|WIT)?")
+# BMKG spells provinces differently in different places; compare on a common key.
+_PROVINCE_ALIASES = {
+    "daerah istimewa yogyakarta": "di yogyakarta",
+    "daerah khusus ibukota jakarta": "dki jakarta",
+    "daerah khusus jakarta": "dki jakarta",
+    "kepulauan riau": "kep riau",
+    "kepulauan bangka belitung": "kep bangka belitung",
+}
+
+
+def parse_alert_time(text):
+    """'12 October 2025, 15:35 WITA' -> (naive local datetime, 'WITA'); (None, None) if unparsable."""
+    m = _ALERT_TIME_RE.search(text or "")
+    month = _MONTHS.get(m.group(2).lower()) if m else None
+    if not m or not month:
+        return None, None
+    try:
+        return datetime(int(m.group(3)), month, int(m.group(1)), int(m.group(4)), int(m.group(5))), m.group(6)
+    except ValueError:
+        return None, None
+
+
+def parse_alert_feed(xml_text):
+    """
+    Parse BMKG's nowcast RSS into a list of alert dicts (one per province warning).
+    Raises BmkgNetworkError if it isn't a usable feed. BMKG's own sample file starts
+    with a blank line before the <?xml?> declaration, which strict parsers reject,
+    so leading whitespace and any BOM are stripped first.
+    """
+    try:
+        root = ET.fromstring((xml_text or "").lstrip("\ufeff \t\r\n"))
+    except ET.ParseError as e:
+        raise BmkgNetworkError(f"BMKG's warning feed isn't valid XML: {e}")
+    channel = root.find("channel")
+    if root.tag != "rss" or channel is None:
+        raise BmkgNetworkError("BMKG's warning feed has an unexpected format.")
+    alerts = []
+    for item in channel.findall("item"):
+        title = (item.findtext("title") or "").strip()
+        desc = item.findtext("description") or ""
+        event, _, province = title.rpartition(" in ")
+        if not event:                      # no " in <province>" part
+            event, province = title, ""
+        districts = []
+        m = re.search(r"especially in:\s*(.*?)\.\s*(?:\n|$)", desc, re.S)
+        if m:
+            districts = [d.strip() for d in m.group(1).split(",") if d.strip()]
+        start_m = re.search(r"starting from (.+?) in parts", desc)
+        end_m = re.search(r"improve by ([^.\n]+)", desc)
+        starts, tz1 = parse_alert_time(start_m.group(1)) if start_m else (None, None)
+        ends, tz2 = parse_alert_time(end_m.group(1)) if end_m else (None, None)
+        alerts.append({
+            "title": title, "event": event.strip(), "province": province.strip(),
+            "districts": districts, "starts": starts, "ends": ends, "timezone": tz1 or tz2,
+            "link": (item.findtext("link") or "").strip(),
+            "published": (item.findtext("pubDate") or "").strip(),
+        })
+    return alerts
+
+
+def _alert_cache_path():
+    return os.path.join(cache_dir(), "alerts_nowcast_en.json")
+
+
+def load_alerts(refresh=False, now=None):
+    """
+    Active BMKG nowcast warnings -> (alerts, cache_age_seconds_or_None).
+    Cached for a few minutes. Unlike forecasts there is NO stale fallback: an old
+    warning list is worse than none, so network failures raise BmkgNetworkError.
+    """
+    now = time.time() if now is None else now
+    path = _alert_cache_path()
+    if not refresh:
+        try:
+            with open(path, encoding="utf-8") as f:
+                entry = json.load(f)
+            age = now - entry["fetched_at"]
+            if 0 <= age < ALERT_CACHE_TTL_SECONDS and isinstance(entry.get("xml"), str):
+                return parse_alert_feed(entry["xml"]), age
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, BmkgError):
+            pass
+    last_error = None
+    for url in ALERT_FEED_URLS:
+        try:
+            response = requests.get(url, timeout=15)
+            response.raise_for_status()
+            xml_text = response.content.decode("utf-8", errors="replace")
+            alerts = parse_alert_feed(xml_text)
+        except requests.exceptions.RequestException as e:
+            last_error = BmkgNetworkError(f"Failed to fetch BMKG's warning feed: {e}")
+            continue
+        except BmkgError as e:
+            last_error = e
+            continue
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = f"{path}.{os.getpid()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"fetched_at": now, "url": url, "xml": xml_text}, f, ensure_ascii=False)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+        return alerts, None
+    raise last_error or BmkgNetworkError("Could not reach BMKG's warning feed.")
+
+
+def _province_key(name):
+    n = normalize(name or "")
+    return _PROVINCE_ALIASES.get(n, n)
+
+
+def alert_state(alert, now_local):
+    """'ended', 'upcoming' or 'active' relative to the region's local time."""
+    if alert["ends"] and now_local > alert["ends"]:
+        return "ended"
+    if alert["starts"] and alert["starts"] > now_local:
+        return "upcoming"
+    return "active"
+
+
+def match_alerts(alerts, place, now_local):
+    """
+    Split live alerts into (covering_your_district, elsewhere_in_your_province).
+    Matching is by province key + district name, both from BMKG's own forecast
+    response for your village. Ended warnings are dropped.
+    """
+    province = _province_key((place or {}).get("province"))
+    district = normalize((place or {}).get("district") or "")
+    covering, elsewhere = [], []
+    if not province:
+        return covering, elsewhere
+    for a in alerts:
+        if _province_key(a["province"]) != province or alert_state(a, now_local) == "ended":
+            continue
+        if district and district in {normalize(d) for d in a["districts"]}:
+            covering.append(a)
+        else:
+            elsewhere.append(a)
+    return covering, elsewhere
+
+
+def alert_phrase(alert, now_local):
+    """'active since 15:35, expected to improve by 17:35 (in 1h 40m)'."""
+    parts = []
+    s, e = alert["starts"], alert["ends"]
+    if s and alert_state(alert, now_local) == "upcoming":
+        parts.append(f"starts {_time_with_day(s, now_local)} (in {human_duration((s - now_local).total_seconds())})")
+    elif s:
+        parts.append(f"active since {_time_with_day(s, now_local)}")
+    else:
+        parts.append("active")
+    if e:
+        parts.append(f"expected to improve by {_time_with_day(e, now_local)} "
+                     f"(in {human_duration((e - now_local).total_seconds())})")
+    return ", ".join(parts)
+
+
+def alert_to_dict(alert, now_local=None):
+    fmt = lambda d: d.strftime(DATETIME_FMT) if d else None  # noqa: E731
+    out = {k: alert[k] for k in ("title", "event", "province", "districts", "timezone", "link", "published")}
+    out["starts"], out["ends"] = fmt(alert["starts"]), fmt(alert["ends"])
+    if now_local is not None:
+        out["state"] = alert_state(alert, now_local)
+    return out
+
+
+def check_alerts_for(fc, now_local, refresh=False):
+    """
+    Used by --rain/--oneline: list of alerts covering this place, or None if the check
+    could not be done (feed unreachable, unknown province/district). Never raises:
+    a flaky warning feed must not break the forecast.
+    """
+    place = fc.place or place_from_label(fc.label)
+    if not place.get("province") or not place.get("district"):
+        return None
+    try:
+        alerts, _age = load_alerts(refresh=refresh)
+    except BmkgError:
+        return None
+    return match_alerts(alerts, place, now_local)[0]
+
+
+def build_alerts_json(adm4_code, display_name=None, refresh=False):
+    fc = load_forecast(adm4_code, refresh=refresh)
+    now = region_now(fc.slots)
+    place = fc.place or place_from_label(fc.label)
+    alerts, age = load_alerts(refresh=refresh)
+    covering, elsewhere = match_alerts(alerts, place, now)
+    result = {
+        "location": {"label": display_name or fc.label, "code": adm4_code},
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "source": ALERT_SOURCE,
+        "alerts": {
+            "province": place.get("province"), "district": place.get("district"),
+            "covering_your_district": [alert_to_dict(a, now) for a in covering],
+            "elsewhere_in_province": [alert_to_dict(a, now) for a in elsewhere],
+            "note": ALERT_NOTE,
+        },
+    }
+    if age is not None:
+        result["alerts"]["feed_age_seconds"] = int(age)
+    if not place.get("province") or not place.get("district"):
+        _add_warning(result, "Could not determine your province/district, so no warnings could be matched.")
+    return result
+
+
+def print_alerts(adm4_code, display_name=None, refresh=False):
+    """Print active BMKG nowcast warnings for the location; return the label shown."""
+    fc = load_forecast(adm4_code, refresh=refresh)
+    label = display_name or fc.label
+    now = region_now(fc.slots)
+    place = fc.place or place_from_label(fc.label)
+    alerts, age = load_alerts(refresh=refresh)
+    covering, elsewhere = match_alerts(alerts, place, now)
+    province, district = place.get("province"), place.get("district")
+
+    print(f"\u26a0\ufe0f  BMKG weather warnings for {label}")
+    print(f"   local time there: {now:%a %d %b, %H:%M}")
+    print("=" * 60)
+    if not province or not district:
+        print("Couldn't work out your province/district from BMKG's data, so warnings can't be matched.")
+    elif covering:
+        for a in covering:
+            print(f"\u26a0\ufe0f  {a['title']}")
+            print(f"   {alert_phrase(a, now)}.")
+            print(f"   Your district ({district}) is in the affected area.")
+            if a["link"]:
+                print(f"   Details: {a['link']}")
+    else:
+        print(f"No active BMKG warning covers {district} ({province}).")
+    if elsewhere:
+        names = []
+        for a in elsewhere:
+            names += [d for d in a["districts"] if d not in names]
+        shown = ", ".join(names[:8]) + (f" and {len(names) - 8} more" if len(names) > 8 else "")
+        ends = [a["ends"] for a in elsewhere if a["ends"]]
+        until = f" (until about {_time_with_day(max(ends), now)})" if ends else ""
+        print(f"\nActive warnings elsewhere in {province}: {shown}{until}.")
+    if not covering:
+        print(f"\nNote: {ALERT_NOTE}")
+    print(f"\nSource: {ALERT_SOURCE}")
+    if age is not None and age >= 60:
+        print(f"(Warning feed saved {human_duration(age)} ago; add --refresh to re-download.)")
     return label
 
 
@@ -989,19 +1352,26 @@ def label_for_code(code, provinsi, kabupaten, kecamatan, desa):
 def show_forecast(code, label, args):
     """Print (text or JSON) the forecast; return the label actually shown."""
     rain = args.rain is not None
+    use_alerts = not args.no_alerts
+    if args.alerts:
+        if args.json:
+            result = build_alerts_json(code, label, refresh=args.refresh)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return result["location"]["label"]
+        return print_alerts(code, label, refresh=args.refresh)
     if args.json:
         if rain:
-            result = build_rain_json(code, label, hours=args.rain, refresh=args.refresh)
+            result = build_rain_json(code, label, hours=args.rain, refresh=args.refresh, alerts=use_alerts)
         else:
-            result = build_forecast_json(code, label, full=args.full, refresh=args.refresh)
+            result = build_forecast_json(code, label, full=args.full, refresh=args.refresh, alerts=use_alerts)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return result["location"]["label"]
     if args.oneline:
         hours = args.rain if rain else ONELINE_RAIN_HOURS
-        return print_oneline(code, label, hours=hours, rain_only=rain, refresh=args.refresh)
+        return print_oneline(code, label, hours=hours, rain_only=rain, refresh=args.refresh, alerts=use_alerts)
     if rain:
-        return print_rain(code, label, hours=args.rain, refresh=args.refresh)
-    return fetch_and_print_weather(code, label, full=args.full, refresh=args.refresh)
+        return print_rain(code, label, hours=args.rain, refresh=args.refresh, alerts=use_alerts)
+    return fetch_and_print_weather(code, label, full=args.full, refresh=args.refresh, alerts=use_alerts)
 
 
 def run(args):
@@ -1099,6 +1469,10 @@ def build_parser():
     parser.add_argument("--oneline", "-o", action="store_true",
                          help="Print a single short line (for status bars, tmux, shell prompts). "
                               "Combine with --rain for just the rain part")
+    parser.add_argument("--alerts", "-a", action="store_true",
+                         help="Show active BMKG thunderstorm/heavy-rain warnings for your district")
+    parser.add_argument("--no-alerts", action="store_true",
+                         help="Don't check for warnings in --rain/--oneline (skips one extra request)")
     parser.add_argument("--refresh", action="store_true",
                          help="Ignore the saved copy of the forecast and download a fresh one")
     parser.add_argument("--json", "-j", action="store_true",
@@ -1114,6 +1488,8 @@ def main(argv=None):
         parser.error(f"--rain HOURS must be between 1 and {MAX_RAIN_HOURS}")
     if args.oneline and args.json:
         parser.error("--oneline and --json can't be combined (use --json for machine-readable output)")
+    if args.alerts and (args.full or args.oneline or args.rain is not None or args.no_alerts):
+        parser.error("--alerts can't be combined with --full, --rain, --oneline or --no-alerts")
     if args.full and (args.rain is not None or args.oneline):
         parser.error("--full can't be combined with --rain or --oneline")
     try:

@@ -1,0 +1,81 @@
+
+<?xml version="1.0" encoding="UTF-8"?>
+    <?xml-stylesheet type="text/xsl" href="/cap/nowcast-rss-style.xsl"?>
+    <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+        <channel>
+            <title>BMKG Weather Alerts</title>
+            <link>https://www.bmkg.go.id/alerts/nowcast/en/rss.xml</link>
+            <description>Weather Alerts from BMKG (Indonesia Agency for Meteorology, Climatology, and Geophysics)</description>
+            <atom:link href="https://www.bmkg.go.id/alerts/nowcast/en/rss.xml" rel="self" type="application/rss+xml"/>
+            <language>en</language>
+            <copyright>public domain</copyright>
+            <pubDate>Sun, 12 Oct 2025 08:46:52 +0000</pubDate>
+            <lastBuildDate>Sun, 12 Oct 2025 08:46:52 +0000</lastBuildDate>
+            <docs>http://blogs.law.harvard.edu/tech/rss</docs>
+
+        <item>
+            <title>Thunderstorm This Evening in Kep. Riau</title>
+            <link>https://www.bmkg.go.id/alerts/nowcast/en/CKR20251012006_alert.xml</link>
+            <description>Thunderstorms and heavy rainfall are forecasted to occur starting from 12 October 2025, 15:40 WIB in parts of Kep. Riau especially in: Jemaja, Jemaja Timur, Kepulauan Posek, Lingga, Lingga Timur, Lingga Utara, Midai, Palmatak, Pulau Tiga, Pulau Tiga Barat, Selayar, Senayang, Serasan, Serasan Timur, Siantan, Siantan Selatan, Siantan Tengah, Siantan Timur, Singkep Barat, Suak Midai, Subi, Tambelan.
+ These conditions may lead to reduced visibility, strong winds, and localized flooding.
+ The public is strongly advised to remain vigilant during this period, limit outdoor activities, and take all necessary precautions to ensure safety.
+ Conditions are expected to gradually improve by 12 October 2025, 17:30 WIB.</description>
+            <author>cuaca.ekstrem@bmkg.go.id (BMKG)</author>
+            <category>Met</category>
+            <guid isPermaLink="false">2.49.0.1.360.0.2025.10.12.08.21.006</guid>
+            <pubDate>Sun, 12 Oct 2025 15:30:00 +0700</pubDate>
+        </item>
+
+        <item>
+            <title>Thunderstorm This Evening in Riau</title>
+            <link>https://www.bmkg.go.id/alerts/nowcast/en/CRU20251012004_alert.xml</link>
+            <description>Thunderstorms and heavy rainfall are forecasted to occur starting from 12 October 2025, 15:25 WIB in parts of Riau especially in: Bangkinang Kota, Bunut, Concong, Gaung, Gunung Sahilan, Kampar, Kampar Kiri, Kampar Kiri Hilir, Kampar Kiri Tengah, Kampar Timur, Koto Kampar Hulu, Kuok, Mandah, Medang Kampai, Pelangiran, Pendalian Iv Koto, Rokan Iv Koto, Salo, Xiii Koto Kampar.
+ These conditions may lead to reduced visibility, strong winds, and localized flooding.
+ The public is strongly advised to remain vigilant during this period, limit outdoor activities, and take all necessary precautions to ensure safety.
+ Conditions are expected to gradually improve by 12 October 2025, 18:30 WIB.</description>
+            <author>cuaca.ekstrem@bmkg.go.id (BMKG)</author>
+            <category>Met</category>
+            <guid isPermaLink="false">2.49.0.1.360.0.2025.10.12.08.14.004</guid>
+            <pubDate>Sun, 12 Oct 2025 15:15:00 +0700</pubDate>
+        </item>
+
+        <item>
+            <title>Thunderstorm This Evening in Nusa Tenggara Barat</title>
+            <link>https://www.bmkg.go.id/alerts/nowcast/en/CNB20251012003_alert.xml</link>
+            <description>Thunderstorms and heavy rainfall are forecasted to occur starting from 12 October 2025, 16:10 WITA in parts of Nusa Tenggara Barat especially in: Batu Lanteh, Batukliang Utara, Gangga, Lenangguar, Orong Telu, Pekat.
+ These conditions may lead to reduced visibility, strong winds, and localized flooding.
+ The public is strongly advised to remain vigilant during this period, limit outdoor activities, and take all necessary precautions to ensure safety.
+ Conditions are expected to gradually improve by 12 October 2025, 17:35 WITA.</description>
+            <author>cuaca.ekstrem@bmkg.go.id (BMKG)</author>
+            <category>Met</category>
+            <guid isPermaLink="false">2.49.0.1.360.0.2025.10.12.08.52.003</guid>
+            <pubDate>Sun, 12 Oct 2025 16:00:00 +0800</pubDate>
+        </item>
+
+        <item>
+            <title>Thunderstorm This Afternoon in DI Yogyakarta</title>
+            <link>https://www.bmkg.go.id/alerts/nowcast/en/CYG20251012003_alert.xml</link>
+            <description>Thunderstorms and heavy rainfall are forecasted to occur starting from 12 October 2025, 14:46 WIB in parts of DI Yogyakarta especially in: Depok, Gamping, Gondokusuman, Jetis, Mlati, Ngaglik, Ngemplak, Semin, Tegalrejo.
+ These conditions may lead to reduced visibility, strong winds, and localized flooding.
+ The public is strongly advised to remain vigilant during this period, limit outdoor activities, and take all necessary precautions to ensure safety.
+ Conditions are expected to gradually improve by 12 October 2025, 16:20 WIB.</description>
+            <author>cuaca.ekstrem@bmkg.go.id (BMKG)</author>
+            <category>Met</category>
+            <guid isPermaLink="false">2.49.0.1.360.0.2025.10.12.08.34.003</guid>
+            <pubDate>Sun, 12 Oct 2025 14:36:00 +0700</pubDate>
+        </item>
+
+        <item>
+            <title>Thunderstorm This Evening in Bali</title>
+            <link>https://www.bmkg.go.id/alerts/nowcast/en/CBL20251012002_alert.xml</link>
+            <description>Thunderstorms and heavy rainfall are forecasted to occur starting from 12 October 2025, 15:35 WITA in parts of Bali especially in: Busungbiu, Jembrana, Negara, Pekutatan, Pupuan, Seririt.
+ These conditions may lead to reduced visibility, strong winds, and localized flooding.
+ The public is strongly advised to remain vigilant during this period, limit outdoor activities, and take all necessary precautions to ensure safety.
+ Conditions are expected to gradually improve by 12 October 2025, 17:35 WITA.</description>
+            <author>cuaca.ekstrem@bmkg.go.id (BMKG)</author>
+            <category>Met</category>
+            <guid isPermaLink="false">2.49.0.1.360.0.2025.10.12.08.51.002</guid>
+            <pubDate>Sun, 12 Oct 2025 15:30:00 +0800</pubDate>
+        </item>
+        </channel>
+    </rss>

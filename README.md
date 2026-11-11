@@ -16,16 +16,27 @@ Found 9 matching locations:
 Pick a number (or 'q' to cancel): 1
 Weather Forecast for: Ubud, Ubud, KAB. GIANYAR, BALI
 ============================================================
+🌧  RAIN OUTLOOK (next 48 h):
+   Rain expected from 16:00 (in about 3h 06m), until about 22:00.
+   Again from 01:00 tomorrow until about 04:00 tomorrow.
+   Heaviest: Hujan Ringan (Light Rain) at 16:00
+------------------------------------------------------------
 🔴 NEXT UPCOMING FORECAST:
    Time        : 2026-08-20 11:00:00
    Weather     : Cerah (Sunny)
    Temperature : 29°C
    Humidity    : 67%
    Wind        : 7.6 km/h from E (112°)
-   Rain        : 0 mm
+   Precip (tp) : 0 mm
    Cloud cover : 48%
    Visibility  : < 10 km
 ```
+
+The plain report always starts with a short **rain outlook** (and any official BMKG
+warning covering your district, see [below](#official-bmkg-warnings-thunderstorms--heavy-rain)),
+because the two slots it then shows (the next one and tomorrow morning) can both be
+dry while rain falls in between. `--full` adds the same outlook and marks every
+rainy slot with 🌧. `--rain` gives the detailed slot-by-slot view.
 
 (Some locations don't report visibility; it then shows `not reported`.)
 
@@ -115,10 +126,13 @@ Heaviest: Hujan Petir (Thunderstorm) at 12:00 tomorrow
 ```
 
 BMKG's public forecast gives each 3-hour slot a weather *category* (e.g.
-"Hujan Sedang") and a precipitation estimate in mm, but no probability of rain.
-A slot counts as rainy if its category is a rain/thunder one, **or** its
-precipitation estimate is at least 1 mm (`RAIN_MM_THRESHOLD` in the script).
-Trace amounts such as 0.1 mm under "Berawan" are shown but not called rain.
+"Hujan Sedang"), but no probability of rain. Responses also contain a `tp` field
+that looks like precipitation in mm, but **it isn't in BMKG's published API
+documentation and isn't shown on BMKG's website**, so its exact meaning is
+unconfirmed. This tool shows it (as `precipitation_mm` in JSON), and uses it only
+as a heuristic: a slot counts as rainy if its category is a rain/thunder one,
+**or** `tp` is at least 1 mm (`RAIN_MM_THRESHOLD` in the script). Small values
+such as 0.1-0.3 mm, which appear even under "Cerah", are shown but not called rain.
 Each slot is a snapshot, not a summary of the whole 3 hours, and the feed starts
 at the upcoming slot, so there is no "now" slot. **A brief or very local shower
 between slots, or one happening right now, can be missed**, so "no rain
@@ -158,6 +172,49 @@ set -g status-right '#(python3 /path/to/cuaca.py --oneline)'
 `--oneline` can't be combined with `--json` or `--full`; `--rain` can't be
 combined with `--full`.
 
+### Official BMKG warnings (thunderstorms / heavy rain)
+
+```bash
+python cuaca.py --alerts
+```
+
+```
+⚠️  BMKG weather warnings for Negara, Negara, KAB. JEMBRANA, BALI
+   local time there: Sun 12 Oct, 16:00
+============================================================
+⚠️  Thunderstorm This Evening in Bali
+   active since 15:35, expected to improve by 17:35 (in 1h 35m).
+   Your district (Negara) is in the affected area.
+```
+
+BMKG publishes short-term (nowcast) early warnings for significant weather, and
+this checks whether one covers **your district** (kecamatan). It also lists active
+warnings elsewhere in your province, so you can tell "storm nearby" from "storm on
+you".
+
+**What this is not:** these warnings cover thunderstorms and heavy rain, usually
+for a couple of hours. Ordinary or light showers never trigger one, so "no active
+warning" does **not** mean it won't rain, and the output says so.
+
+When a warning covers you, the default report, `--full`, `--rain` and `--oneline` all mention it automatically:
+
+```
+Gianyar: 28°C Mostly Cloudy, wind 8 km/h E | rain 20:00 (in 4h) | ⚠ Thunderstorm This Evening until 17:35
+```
+
+That check costs one extra request, cached for 5 minutes, and a failure there never
+affects the forecast (the warning part is just left out). Use `--no-alerts` to skip
+it. The JSON outputs get a `"warnings"` list (present only if the check worked;
+an empty list means nothing covers you), and `--alerts --json` gives the full
+picture. `--alerts` can't be combined with `--full`, `--rain`, `--oneline` or
+`--no-alerts`.
+
+Matching is by province and district name (taken from BMKG's forecast data for
+your village), ignoring case and punctuation. Warnings are never served from a
+stale cache: if the feed can't be reached, `--alerts` reports an error.
+Data: BMKG's [open nowcast feed](https://data.bmkg.go.id/peringatan-dini-cuaca),
+which requires crediting BMKG and allows 60 requests per minute per IP.
+
 Get JSON output instead of human-readable text — handy for piping into other
 tools or dashboards:
 ```bash
@@ -171,7 +228,7 @@ python cuaca.py --location --json | jq
 and the default (no-args) mode. With `--rain` the body is a `rain` object
 (`will_rain`, `raining_now`, `starts`, `starts_in_minutes`, `ends`, `episodes`,
 `heaviest`, `total_precipitation_mm`, and every slot in the window flagged `wet`).
-Every slot also carries `precipitation_mm`, and the top level has
+Every slot also carries `precipitation_mm` (from BMKG's undocumented `tp` field), and the top level has
 `forecast_issued_utc` (when BMKG's model run was issued). When combined with `--search`, it auto-picks the top
 match instead of prompting (like `--yes`), since a JSON/piped workflow can't
 answer an interactive prompt.
@@ -202,7 +259,9 @@ Example (`--json`, short mode):
 }
 ```
 
-With `--full`, `next_forecast`/`tomorrow_morning_forecast` are replaced by a
+Both the default and `--full` JSON include a `rain_outlook` object (the same
+analysis as `--rain`, without the slot list) and, if the check worked, a `warnings`
+list. With `--full`, `next_forecast`/`tomorrow_morning_forecast` are replaced by a
 `forecasts` array containing every 3-hourly slot in the same shape.
 `generated_at` is in UTC.
 
@@ -268,7 +327,8 @@ it is left untranslated rather than guessed.
 
 ## Tests
 
-The tests run offline (a small fixture region file and a fake BMKG response):
+The tests run offline (a small fixture region file, a fake BMKG response, and a
+trimmed copy of BMKG's official sample warning feed in `tests/fixtures/`):
 
 ```bash
 pip install pytest

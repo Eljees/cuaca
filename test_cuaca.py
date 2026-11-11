@@ -12,10 +12,27 @@ import requests
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import cuaca as b  # noqa: E402
 
+_REAL_LOAD_ALERTS = b.load_alerts
+
+
 @pytest.fixture(autouse=True)
 def isolated_cache(tmp_path, monkeypatch):
     """Never touch the real ~/.cache during tests."""
     monkeypatch.setenv("BMKG_CACHE_DIR", str(tmp_path / "cache"))
+
+
+@pytest.fixture(autouse=True)
+def no_live_alerts(monkeypatch):
+    """Tests whose fake network answers every URL with a forecast must not hit the warning
+    feed. Warning tests opt back in with the `live_alerts` fixture."""
+    def disabled(*a, **k):
+        raise b.BmkgNetworkError("warning feed disabled in tests")
+    monkeypatch.setattr(b, "load_alerts", disabled)
+
+
+@pytest.fixture
+def live_alerts(monkeypatch):
+    monkeypatch.setattr(b, "load_alerts", _REAL_LOAD_ALERTS)
 
 
 FIXTURE_CSV = """51,BALI
@@ -641,7 +658,7 @@ REAL_SLOT = {
 def test_real_slot_formats_without_none_and_with_bmkg_english():
     text = b.format_block(REAL_SLOT)
     assert "Berawan (Mostly Cloudy)" in text
-    assert "Rain        : 0.1 mm" in text
+    assert "Precip (tp) : 0.1 mm" in text
     assert "Visibility  : not reported" in text and "None" not in text
 
 
@@ -716,7 +733,8 @@ def test_rain_output_shows_amounts(monkeypatch, db, capsys):
     assert b.main(["--code", CODE, "--rain"]) == 0
     out = capsys.readouterr().out
     assert "Hujan Sedang (Moderate Rain)  4.5 mm" in out
-    assert "precipitation estimate for the window: 4.8 mm" in out
+    assert "tp figures add up to 4.8 mm over the window" in out
+    assert "not in BMKG's API documentation" in out
     assert "0.3 mm" in out  # trace amounts are still shown, just not called rain
 
 
@@ -788,6 +806,472 @@ def test_default_window_covers_tomorrow_evening():
     assert b.analyze_rain(slots, now, 24)["will_rain"] is False   # the old default's blind spot
     an = b.analyze_rain(slots, now, b.DEFAULT_RAIN_HOURS)
     assert an["will_rain"] and an["starts"] == "2026-10-27 23:00:00"
+
+
+# ====================================================== BMKG nowcast warnings
+FIXTURE_FEED = os.path.join(os.path.dirname(__file__), "fixtures", "nowcast-feed-en.xml")
+
+
+def real_feed_text():
+    with open(FIXTURE_FEED, encoding="utf-8") as f:
+        return f.read()
+
+
+def feed_xml(*items):
+    """Minimal BMKG-style RSS. items: (title, description) pairs."""
+    body = "".join(
+        f"<item><title>{t}</title><link>https://example.test/{n}_alert.xml</link>"
+        f"<description>{d}</description><pubDate>Thu, 20 Aug 2026 13:00:00 +0800</pubDate></item>"
+        for n, (t, d) in enumerate(items))
+    return f'<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>x</title>{body}</channel></rss>'
+
+
+def storm_desc(districts, start="20 August 2026, 13:00 WITA", end="20 August 2026, 15:00 WITA", province="Bali"):
+    return (f"Thunderstorms and heavy rainfall are forecasted to occur starting from {start} in parts of "
+            f"{province} especially in: {districts}.\n These conditions may lead to reduced visibility.\n "
+            f"Conditions are expected to gradually improve by {end}.")
+
+
+def test_parse_alert_time():
+    assert b.parse_alert_time("12 October 2025, 15:35 WITA") == (datetime(2025, 10, 12, 15, 35), "WITA")
+    assert b.parse_alert_time("1 January 2026, 06:05 WIB") == (datetime(2026, 1, 1, 6, 5), "WIB")
+    assert b.parse_alert_time("3 May 2026 09:00") == (datetime(2026, 5, 3, 9, 0), None)
+    for bad in ("", None, "nonsense", "31 February 2025, 10:00 WIB", "12 Octobre 2025, 15:35 WIB"):
+        assert b.parse_alert_time(bad) == (None, None)
+
+
+def test_parse_official_sample_feed():
+    """BMKG's own sample file starts with a blank line before <?xml ?>."""
+    assert real_feed_text().startswith("\n<?xml")
+    alerts = b.parse_alert_feed(real_feed_text())
+    assert len(alerts) == 5
+    bali = next(a for a in alerts if a["province"] == "Bali")
+    assert bali["event"] == "Thunderstorm This Evening"
+    assert bali["districts"] == ["Busungbiu", "Jembrana", "Negara", "Pekutatan", "Pupuan", "Seririt"]
+    assert bali["starts"] == datetime(2025, 10, 12, 15, 35) and bali["ends"] == datetime(2025, 10, 12, 17, 35)
+    assert bali["timezone"] == "WITA" and bali["link"].endswith("CBL20251012002_alert.xml")
+    assert {a["province"] for a in alerts} == {"Bali", "Riau", "Kep. Riau", "DI Yogyakarta", "Nusa Tenggara Barat"}
+
+
+def test_parse_tolerates_bom_and_whitespace_and_empty_feed():
+    xml = feed_xml(("Thunderstorm in Bali", storm_desc("Ubud")))
+    assert len(b.parse_alert_feed("\ufeff \n\n" + xml)) == 1
+    assert b.parse_alert_feed(feed_xml()) == []        # valid feed, nothing active
+
+
+@pytest.mark.parametrize("bad", ["", "<html><body>Maintenance</body></html>", "not xml at all",
+                                 '<?xml version="1.0"?><feed></feed>'])
+def test_parse_rejects_non_feeds(bad):
+    with pytest.raises(b.BmkgNetworkError):
+        b.parse_alert_feed(bad)
+
+
+def test_parse_district_names_with_punctuation_and_odd_items():
+    desc = storm_desc("Bl. Limbangan, Sidua'Ori, Cipeunduey")
+    a = b.parse_alert_feed(feed_xml(("Thunderstorm This Afternoon in Jawa Barat", desc)))[0]
+    assert a["districts"] == ["Bl. Limbangan", "Sidua'Ori", "Cipeunduey"]
+    odd = b.parse_alert_feed(feed_xml(("Severe weather", "No structure here at all.")))[0]
+    assert odd["province"] == "" and odd["districts"] == [] and odd["starts"] is None and odd["ends"] is None
+
+
+NOW_BALI = datetime(2025, 10, 12, 16, 0)
+
+
+def real_alerts():
+    return b.parse_alert_feed(real_feed_text())
+
+
+def test_match_district_in_alert_vs_elsewhere_in_province():
+    cov, elsewhere = b.match_alerts(real_alerts(), {"province": "BALI", "district": "Negara"}, NOW_BALI)
+    assert [a["province"] for a in cov] == ["Bali"] and elsewhere == []
+    cov, elsewhere = b.match_alerts(real_alerts(), {"province": "Bali", "district": "Gianyar"}, NOW_BALI)
+    assert cov == [] and len(elsewhere) == 1            # Bali has a warning, but not for Gianyar
+
+
+def test_match_ignores_other_provinces_and_missing_place():
+    assert b.match_alerts(real_alerts(), {"province": "Aceh", "district": "Gianyar"}, NOW_BALI) == ([], [])
+    assert b.match_alerts(real_alerts(), {}, NOW_BALI) == ([], [])
+    assert b.match_alerts(real_alerts(), None, NOW_BALI) == ([], [])
+    # no district known: nothing can be 'covering', but the province's warnings are still reported
+    cov, elsewhere = b.match_alerts(real_alerts(), {"province": "Bali"}, NOW_BALI)
+    assert cov == [] and len(elsewhere) == 1
+
+
+@pytest.mark.parametrize("district", ["Negara", "NEGARA", "negara", " Negara "])
+def test_district_matching_ignores_case_and_spacing(district):
+    assert len(b.match_alerts(real_alerts(), {"province": "BALI", "district": district}, NOW_BALI)[0]) == 1
+
+
+@pytest.mark.parametrize("district", ["Bl. Limbangan", "BL LIMBANGAN", "bl.limbangan", "Bl.  Limbangan"])
+def test_district_matching_ignores_punctuation(district):
+    alerts = b.parse_alert_feed(feed_xml(("Thunderstorm in Jawa Barat", storm_desc("Bl. Limbangan, Cisarua", province="Jawa Barat"))))
+    now = datetime(2026, 8, 20, 14, 0)
+    assert len(b.match_alerts(alerts, {"province": "Jawa Barat", "district": district}, now)[0]) == 1
+
+
+def test_province_spellings_match_but_riau_is_not_kep_riau():
+    alerts = real_alerts()
+    riau = [a for a in alerts if a["province"] == "Riau"][0]["districts"][0]
+    kep = [a for a in alerts if a["province"] == "Kep. Riau"][0]["districts"][0]
+    now = datetime(2025, 10, 12, 16, 0)
+    assert len(b.match_alerts(alerts, {"province": "Riau", "district": riau}, now)[0]) == 1
+    assert b.match_alerts(alerts, {"province": "Riau", "district": kep}, now)[0] == []   # no cross-talk
+    assert len(b.match_alerts(alerts, {"province": "Kepulauan Riau", "district": kep}, now)[0]) == 1
+    ygy = [a for a in alerts if a["province"] == "DI Yogyakarta"][0]["districts"][0]
+    assert len(b.match_alerts(alerts, {"province": "Daerah Istimewa Yogyakarta", "district": ygy}, now)[0]) == 1
+
+
+def test_ended_alerts_are_dropped_and_upcoming_are_kept():
+    place = {"province": "Bali", "district": "Negara"}
+    assert b.match_alerts(real_alerts(), place, datetime(2025, 10, 12, 17, 36)) == ([], [])
+    cov, _ = b.match_alerts(real_alerts(), place, datetime(2025, 10, 12, 15, 0))
+    assert len(cov) == 1 and b.alert_state(cov[0], datetime(2025, 10, 12, 15, 0)) == "upcoming"
+
+
+def test_alert_phrase():
+    a = real_alerts()[[x["province"] for x in real_alerts()].index("Bali")]
+    assert b.alert_phrase(a, datetime(2025, 10, 12, 16, 0)) == \
+        "active since 15:35, expected to improve by 17:35 (in 1h 35m)"
+    assert b.alert_phrase(a, datetime(2025, 10, 12, 15, 0)) == \
+        "starts 15:35 (in 35 min), expected to improve by 17:35 (in 2h 35m)"
+    no_times = dict(a, starts=None, ends=None)
+    assert b.alert_phrase(no_times, NOW_BALI) == "active"
+
+
+# ---- fetching and caching the feed
+class FeedResp:
+    status_code = 200
+
+    def __init__(self, text, status=200):
+        self.content, self.status_code = text.encode("utf-8"), status
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.exceptions.HTTPError(f"{self.status_code}", response=self)
+
+
+def test_feed_cached_for_ttl_then_refetched(live_alerts, monkeypatch):
+    calls = []
+    monkeypatch.setattr(b.requests, "get", lambda url, **k: calls.append(url) or FeedResp(real_feed_text()))
+    a1, age1 = b.load_alerts(now=1000.0)
+    a2, age2 = b.load_alerts(now=1000.0 + 120)
+    assert len(calls) == 1 and age1 is None and age2 == 120 and len(a1) == len(a2) == 5
+    b.load_alerts(now=1000.0 + b.ALERT_CACHE_TTL_SECONDS + 1)
+    assert len(calls) == 2
+    b.load_alerts(refresh=True, now=1000.0 + b.ALERT_CACHE_TTL_SECONDS + 2)
+    assert len(calls) == 3
+
+
+def test_feed_falls_back_to_second_url(live_alerts, monkeypatch):
+    seen = []
+
+    def fake(url, **k):
+        seen.append(url)
+        if url == b.ALERT_FEED_URLS[0]:
+            return FeedResp("<html>not found</html>")        # 200 but not a feed
+        return FeedResp(real_feed_text())
+    monkeypatch.setattr(b.requests, "get", fake)
+    assert len(b.load_alerts()[0]) == 5 and seen == list(b.ALERT_FEED_URLS)
+
+
+def test_feed_failure_raises_and_never_serves_stale_warnings(live_alerts, monkeypatch):
+    monkeypatch.setattr(b.requests, "get", lambda url, **k: FeedResp(real_feed_text()))
+    b.load_alerts(now=1000.0)                                   # populate cache
+
+    def boom(url, **k):
+        raise requests.exceptions.ConnectionError("down")
+    monkeypatch.setattr(b.requests, "get", boom)
+    with pytest.raises(b.BmkgNetworkError):
+        b.load_alerts(now=1000.0 + 3600)                        # expired cache is NOT used
+
+
+def test_corrupt_alert_cache_is_ignored(live_alerts, monkeypatch):
+    calls = []
+    monkeypatch.setattr(b.requests, "get", lambda url, **k: calls.append(url) or FeedResp(real_feed_text()))
+    b.load_alerts(now=1000.0)
+    with open(b._alert_cache_path(), "w") as f:
+        f.write("{broken")
+    assert len(b.load_alerts(now=1001.0)[0]) == 5 and len(calls) == 2
+
+
+# ---- CLI
+LOKASI = {"desa": "Ubud", "kecamatan": "Ubud", "kotkab": "KAB. GIANYAR", "provinsi": "BALI",
+          "lat": "-8.5069", "lon": 115.2625}
+
+
+def routed(monkeypatch, db, feed=None, feed_error=None):
+    """Fake network: forecast for BMKG_URL, `feed` text (or error) for the warning feed."""
+    slots = series(["Cerah", "Cerah Berawan", "Hujan Sedang", "Berawan"])
+    fc_payload = {"lokasi": LOKASI, "data": [{"cuaca": [slots]}]}
+    feed_calls = []
+
+    def fake(url, **k):
+        if "alerts/nowcast" in url:
+            feed_calls.append(url)
+            if feed_error:
+                raise feed_error
+            return FeedResp(feed)
+        return FakeResp(fc_payload)
+    monkeypatch.setattr(b.requests, "get", fake)
+    monkeypatch.setattr(b, "load_wilayah", lambda *a, **k: db)
+    monkeypatch.setattr(b, "region_now", lambda f, now_utc=None: datetime(2026, 8, 20, 13, 30))
+    return feed_calls
+
+
+UBUD_STORM = feed_xml(("Thunderstorm This Afternoon in Bali", storm_desc("Mas, Ubud, Sukawati")))
+NO_UBUD_STORM = feed_xml(("Thunderstorm This Afternoon in Bali", storm_desc("Negara, Pupuan")))
+
+
+def test_alerts_command_when_warning_covers_you(live_alerts, monkeypatch, db, capsys):
+    routed(monkeypatch, db, UBUD_STORM)
+    assert b.main(["--code", CODE, "--alerts"]) == 0
+    out = capsys.readouterr().out
+    assert "Thunderstorm This Afternoon in Bali" in out
+    assert "active since 13:00, expected to improve by 15:00 (in 1h 30m)" in out
+    assert "Your district (Ubud) is in the affected area." in out
+    assert "No active BMKG warning" not in out and "Source: BMKG nowcast" in out
+
+
+def test_alerts_command_when_warning_is_elsewhere_in_province(live_alerts, monkeypatch, db, capsys):
+    routed(monkeypatch, db, NO_UBUD_STORM)
+    assert b.main(["--code", CODE, "--alerts"]) == 0
+    out = capsys.readouterr().out
+    assert "No active BMKG warning covers Ubud (BALI)." in out
+    assert "Active warnings elsewhere in BALI: Negara, Pupuan (until about 15:00)." in out
+    assert "does not mean it won't rain" in out
+
+
+def test_alerts_command_with_nothing_active(live_alerts, monkeypatch, db, capsys):
+    routed(monkeypatch, db, feed_xml())
+    assert b.main(["--code", CODE, "--alerts"]) == 0
+    out = capsys.readouterr().out
+    assert "No active BMKG warning covers Ubud" in out and "elsewhere" not in out
+
+
+def test_alerts_json(live_alerts, monkeypatch, db, capsys):
+    routed(monkeypatch, db, UBUD_STORM)
+    assert b.main(["--code", CODE, "--alerts", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    cov = data["alerts"]["covering_your_district"]
+    assert len(cov) == 1 and cov[0]["state"] == "active" and cov[0]["ends"] == "2026-08-20 15:00:00"
+    assert data["alerts"]["district"] == "Ubud" and data["alerts"]["elsewhere_in_province"] == []
+    assert "does not mean it won't rain" in data["alerts"]["note"]
+
+
+def test_alerts_command_feed_down_is_a_clean_error(live_alerts, monkeypatch, db, capsys):
+    routed(monkeypatch, db, feed_error=requests.exceptions.ConnectionError("down"))
+    assert b.main(["--code", CODE, "--alerts", "--json"]) == 1
+    assert "warning feed" in json.loads(capsys.readouterr().out)["error"]
+    assert b.main(["--code", CODE, "--alerts"]) == 1
+    assert "warning feed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("extra", [["--full"], ["--oneline"], ["--rain"], ["--no-alerts"]])
+def test_alerts_flag_conflicts(extra, capsys):
+    with pytest.raises(SystemExit) as exc:
+        b.main(["--code", CODE, "--alerts", *extra])
+    assert exc.value.code == 2
+
+
+def test_rain_output_shows_warning_covering_you(live_alerts, monkeypatch, db, capsys):
+    routed(monkeypatch, db, UBUD_STORM)
+    assert b.main(["--code", CODE, "--rain"]) == 0
+    out = capsys.readouterr().out
+    assert ("BMKG warning: Thunderstorm This Afternoon: active since 13:00, "
+            "expected to improve by 15:00 (in 1h 30m).") in out
+    assert out.index("BMKG warning") < out.index("Rain expected")
+
+
+def test_rain_output_has_no_warning_line_for_other_districts(live_alerts, monkeypatch, db, capsys):
+    routed(monkeypatch, db, NO_UBUD_STORM)
+    b.main(["--code", CODE, "--rain"])
+    assert "BMKG warning" not in capsys.readouterr().out
+
+
+def test_oneline_appends_warning(live_alerts, monkeypatch, db, capsys):
+    routed(monkeypatch, db, UBUD_STORM)
+    b.main(["--code", CODE, "--oneline"])
+    out = capsys.readouterr().out
+    assert out.endswith(" | \u26a0 Thunderstorm This Afternoon until 15:00\n") and out.count("\n") == 1
+    b.main(["--code", CODE, "--oneline", "--rain", "6"])
+    assert capsys.readouterr().out.rstrip().endswith("\u26a0 Thunderstorm This Afternoon until 15:00")
+
+
+def test_oneline_upcoming_warning(live_alerts, monkeypatch, db, capsys):
+    soon = feed_xml(("Thunderstorm This Evening in Bali",
+                     storm_desc("Ubud", start="20 August 2026, 14:00 WITA", end="20 August 2026, 16:00 WITA")))
+    routed(monkeypatch, db, soon)
+    b.main(["--code", CODE, "--oneline"])
+    assert capsys.readouterr().out.rstrip().endswith("\u26a0 Thunderstorm This Evening from 14:00")
+
+
+def test_flaky_warning_feed_never_breaks_the_forecast(live_alerts, monkeypatch, db, capsys):
+    routed(monkeypatch, db, feed_error=requests.exceptions.ConnectionError("down"))
+    for argv in (["--rain"], ["--oneline"], ["--rain", "--json"]):
+        assert b.main(["--code", CODE, *argv]) == 0
+        out, err = capsys.readouterr()
+        assert "warning" not in out.lower() and err == ""
+    b.main(["--code", CODE, "--rain", "--json"])
+    assert "warnings" not in json.loads(capsys.readouterr().out)    # absent = check not done
+
+
+def test_no_alerts_flag_skips_the_extra_request(live_alerts, monkeypatch, db, capsys):
+    feed_calls = routed(monkeypatch, db, UBUD_STORM)
+    b.main(["--code", CODE, "--rain", "--no-alerts"])
+    b.main(["--code", CODE, "--oneline", "--no-alerts"])
+    b.main(["--code", CODE, "--rain", "--json", "--no-alerts"])
+    out = capsys.readouterr().out
+    assert feed_calls == [] and "warning" not in out.lower()
+
+
+def test_rain_json_warnings_key(live_alerts, monkeypatch, db, capsys):
+    routed(monkeypatch, db, UBUD_STORM)
+    b.main(["--code", CODE, "--rain", "--json"])
+    w = json.loads(capsys.readouterr().out)["warnings"]
+    assert len(w) == 1 and w[0]["event"] == "Thunderstorm This Afternoon" and w[0]["state"] == "active"
+    routed(monkeypatch, db, NO_UBUD_STORM)
+    b.main(["--code", CODE, "--rain", "--json", "--refresh"])
+    assert json.loads(capsys.readouterr().out)["warnings"] == []   # check done, nothing covers you
+
+
+# ---- forecast now carries the place, and old caches still work
+def test_forecast_carries_and_caches_place(monkeypatch):
+    monkeypatch.setattr(b.requests, "get", lambda *a, **k: FakeResp({"lokasi": LOKASI, "data": [{"cuaca": [SLOTS]}]}))
+    fc = b.load_forecast(CODE, now=1000.0)
+    assert fc.place == {"province": "BALI", "regency": "KAB. GIANYAR", "district": "Ubud", "village": "Ubud",
+                        "lat": -8.5069, "lon": 115.2625}
+    assert b.load_forecast(CODE, now=1100.0).place == fc.place      # from the cache
+
+
+def test_old_cache_entries_without_place_fall_back_to_the_label(monkeypatch):
+    monkeypatch.setattr(b.requests, "get", lambda *a, **k: FakeResp(payload(SLOTS)))
+    b.load_forecast(CODE, now=1000.0)
+    path = b._cache_path(CODE)
+    entry = json.load(open(path))
+    entry.pop("place")
+    json.dump(entry, open(path, "w"))
+    place = b.load_forecast(CODE, now=1100.0).place
+    assert place["district"] == "Ubud" and place["province"] == "BALI"
+    assert b.place_from_label("garbage") == {} and b.place_from_label("") == {}
+
+
+# ====================================================== rain must show in the default report
+# Real report: the default view showed only 13:00 and tomorrow 07:00 (both "Berawan") while
+# BMKG forecast light rain at 16:00, 19:00 and 01:00. Data below is from that user's --full run.
+USER_SLOTS_RAW = [
+    # (local datetime, BMKG weather_desc, BMKG weather_desc_en, temp, tp)
+    ("2026-11-11 13:00:00", "Berawan", "Mostly Cloudy", 31, 0),
+    ("2026-11-11 16:00:00", "Hujan Ringan", "Light Rain", 27, 3.3),
+    ("2026-11-11 19:00:00", "Hujan Ringan", "Light Rain", 25, 2.0),
+    ("2026-11-11 22:00:00", "Cerah", "Sunny", 24, 0),
+    ("2026-11-12 01:00:00", "Hujan Ringan", "Light Rain", 24, 2.0),
+    ("2026-11-12 04:00:00", "Berawan", "Mostly Cloudy", 23, 0),
+    ("2026-11-12 07:00:00", "Berawan", "Mostly Cloudy", 25, 0),
+    ("2026-11-12 10:00:00", "Cerah Berawan", "Partly Cloudy", 29, 0),
+    ("2026-11-12 13:00:00", "Cerah", "Sunny", 31, 0),
+    ("2026-11-12 16:00:00", "Cerah", "Sunny", 29, 0),
+    ("2026-11-12 19:00:00", "Berawan", "Mostly Cloudy", 26, 0),
+    ("2026-11-12 22:00:00", "Cerah Berawan", "Partly Cloudy", 26, 0),
+    ("2026-11-13 01:00:00", "Cerah Berawan", "Partly Cloudy", 25, 0),
+    ("2026-11-13 10:00:00", "Cerah", "Sunny", 30, 0),
+]
+
+
+def user_slots(raw=USER_SLOTS_RAW):
+    from datetime import timedelta
+    out = []
+    for loc, desc, en, temp, tp in raw:
+        dt = datetime.strptime(loc, b.DATETIME_FMT)
+        out.append(slot(loc, (dt - timedelta(hours=8)).strftime(b.DATETIME_FMT), weather_desc=desc,
+                        weather_desc_en=en, t=temp, tp=tp, analysis_date="2026-11-11T00:00:00"))
+    return out
+
+
+@pytest.fixture
+def user_cli(monkeypatch, db):
+    """The reporter's situation: Abianbase, 12:54 local on 11 Nov 2026."""
+    lokasi = {"desa": "Abianbase", "kecamatan": "Gianyar", "kotkab": "KAB. GIANYAR", "provinsi": "Bali"}
+    monkeypatch.setattr(b.requests, "get",
+                        lambda *a, **k: FakeResp({"lokasi": lokasi, "data": [{"cuaca": [user_slots()]}]}))
+    monkeypatch.setattr(b, "load_wilayah", lambda *a, **k: db)
+    monkeypatch.setattr(b, "region_now", lambda f, now_utc=None: datetime(2026, 11, 11, 12, 54))
+
+
+def test_regression_default_view_mentions_rain(user_cli, capsys):
+    assert b.main(["--code", CODE]) == 0
+    out = capsys.readouterr().out
+    assert "RAIN OUTLOOK (next 48 h):" in out
+    assert "Rain expected from 16:00" in out and "until about 22:00" in out
+    assert "Again from 01:00 tomorrow until about 04:00 tomorrow." in out
+    assert "Heaviest: Hujan Ringan (Light Rain) at 16:00" in out
+    # the outlook comes first, and the two familiar blocks are still there
+    assert out.index("RAIN OUTLOOK") < out.index("NEXT UPCOMING FORECAST") < out.index("TOMORROW MORNING FORECAST")
+
+
+def test_default_view_when_dry(monkeypatch, db, capsys):
+    dry_cli(monkeypatch, db)
+    b.main(["--code", CODE])
+    out = capsys.readouterr().out
+    assert "RAIN OUTLOOK (next 48 h):" in out and "No rain forecast in the next 48 hours." in out
+
+
+def test_full_view_has_outlook_and_marks_only_rainy_slots(user_cli, capsys):
+    b.main(["--code", CODE, "--full"])
+    out = capsys.readouterr().out
+    assert "RAIN OUTLOOK (next 72 h):" in out and "Rain expected from 16:00" in out
+    wet = [ln for ln in out.splitlines() if "Hujan Ringan" in ln and "°C" in ln]
+    dry = [ln for ln in out.splitlines() if "°C" in ln and "Hujan" not in ln]
+    assert len(wet) == 3 and all("\U0001F327" in ln for ln in wet)
+    assert dry and not any("\U0001F327" in ln for ln in dry)
+
+
+def test_stale_default_view_shows_warning_not_outlook(monkeypatch, db, capsys):
+    dry_cli(monkeypatch, db)
+    monkeypatch.setattr(b, "region_now", lambda f, now_utc=None: datetime(2026, 9, 1, 0, 0))
+    assert b.main(["--code", CODE]) == 0
+    out = capsys.readouterr().out
+    assert "out of date" in out and "RAIN OUTLOOK" not in out
+
+
+def test_default_json_has_rain_outlook_without_slot_list(user_cli, capsys):
+    b.main(["--code", CODE, "--json"])
+    data = json.loads(capsys.readouterr().out)
+    ro = data["rain_outlook"]
+    assert ro["window_hours"] == 48 and ro["will_rain"] is True and "slots" not in ro
+    assert [e["starts"] for e in ro["episodes"]] == ["2026-11-11 16:00:00", "2026-11-12 01:00:00"]
+    assert data["next_forecast"]["weather_desc_en"] == "Mostly Cloudy"     # existing keys unchanged
+
+
+def test_full_json_has_rain_outlook_over_72h(user_cli, capsys):
+    b.main(["--code", CODE, "--full", "--json"])
+    data = json.loads(capsys.readouterr().out)
+    assert data["rain_outlook"]["window_hours"] == 72 and len(data["forecasts"]) == len(USER_SLOTS_RAW)
+
+
+def test_default_view_shows_covering_warning_first(live_alerts, monkeypatch, db, capsys):
+    routed(monkeypatch, db, UBUD_STORM)
+    b.main(["--code", CODE])
+    out = capsys.readouterr().out
+    assert "BMKG warning: Thunderstorm This Afternoon: active since 13:00" in out
+    assert out.index("BMKG warning") < out.index("RAIN OUTLOOK") < out.index("NEXT UPCOMING FORECAST")
+
+
+def test_default_view_no_alerts_flag_and_flaky_feed(live_alerts, monkeypatch, db, capsys):
+    feed_calls = routed(monkeypatch, db, UBUD_STORM)
+    b.main(["--code", CODE, "--no-alerts"])
+    assert feed_calls == [] and "BMKG warning" not in capsys.readouterr().out
+    routed(monkeypatch, db, feed_error=requests.exceptions.ConnectionError("down"))
+    assert b.main(["--code", CODE, "--refresh"]) == 0
+    out, err = capsys.readouterr()
+    assert "RAIN OUTLOOK" in out and "BMKG warning" not in out and err == ""
+    b.main(["--code", CODE, "--json"])
+    assert "warnings" not in json.loads(capsys.readouterr().out)
+
+
+def test_default_json_warnings_key_when_feed_ok(live_alerts, monkeypatch, db, capsys):
+    routed(monkeypatch, db, UBUD_STORM)
+    b.main(["--code", CODE, "--json"])
+    assert len(json.loads(capsys.readouterr().out)["warnings"]) == 1
 
 
 if __name__ == "__main__":  # allow `python test_cuaca.py`
